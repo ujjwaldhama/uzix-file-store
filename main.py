@@ -20,14 +20,12 @@ from telegram.ext import (
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "7713141047"))
-STORAGE_CHANNEL = int(
-    os.getenv("STORAGE_CHANNEL", "-1005953082897")
-)
-
+STORAGE_CHANNEL = int(os.getenv("STORAGE_CHANNEL", "-1005953082897"))
 DB_PATH = os.getenv("DB_PATH", "uzix.db")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("UZIX")
+
 
 # ================= DATABASE =================
 
@@ -47,12 +45,14 @@ def init_db():
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
             )
         """)
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS channels (
                 channel TEXT PRIMARY KEY
@@ -63,6 +63,7 @@ def init_db():
             "protect": "1",
             "auto_delete": "0",
             "force_join": "0",
+            "start_message": "👋 Welcome to UZIX File Store!"
         }
 
         for key, value in defaults.items():
@@ -78,6 +79,7 @@ def get_setting(key):
             "SELECT value FROM settings WHERE key=?",
             (key,)
         ).fetchone()
+
         return row["value"] if row else None
 
 
@@ -86,7 +88,8 @@ def set_setting(key, value):
         con.execute("""
             INSERT INTO settings(key, value)
             VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            ON CONFLICT(key)
+            DO UPDATE SET value=excluded.value
         """, (key, str(value)))
 
 
@@ -113,11 +116,14 @@ def admin_menu():
     force = get_setting("force_join") == "1"
     delete_time = int(get_setting("auto_delete") or 0)
 
-    delete_label = (
-        f"{delete_time // 60} minutes"
-        if delete_time >= 60 and delete_time % 60 == 0
-        else f"{delete_time} seconds" if delete_time else "Never"
-    )
+    if delete_time >= 3600 and delete_time % 3600 == 0:
+        delete_label = f"{delete_time // 3600} hours"
+    elif delete_time >= 60 and delete_time % 60 == 0:
+        delete_label = f"{delete_time // 60} minutes"
+    elif delete_time:
+        delete_label = f"{delete_time} seconds"
+    else:
+        delete_label = "Never"
 
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(
@@ -140,6 +146,10 @@ def admin_menu():
             "📋 View / Remove Channels",
             callback_data="channels"
         )],
+        [InlineKeyboardButton(
+            "💬 Set Start Message",
+            callback_data="set_start_message"
+        )],
         [InlineKeyboardButton("🔙 Back", callback_data="home")],
     ])
 
@@ -151,6 +161,7 @@ def get_channels():
         rows = con.execute(
             "SELECT channel FROM channels ORDER BY channel"
         ).fetchall()
+
         return [row["channel"] for row in rows]
 
 
@@ -177,21 +188,23 @@ async def check_membership(bot, user_id):
     return True
 
 
-async def force_join_message(update):
+async def send_force_join(chat, bot):
     buttons = []
 
     for channel in get_channels():
         try:
-            chat = await update.get_bot().get_chat(channel)
-            if chat.username:
+            channel_chat = await bot.get_chat(channel)
+
+            if channel_chat.username:
                 buttons.append([
                     InlineKeyboardButton(
-                        f"Join {chat.title}",
-                        url=f"https://t.me/{chat.username}"
+                        f"Join {channel_chat.title}",
+                        url=f"https://t.me/{channel_chat.username}"
                     )
                 ])
+
         except TelegramError:
-            pass
+            logger.exception("Could not load force join channel")
 
     buttons.append([
         InlineKeyboardButton(
@@ -200,11 +213,15 @@ async def force_join_message(update):
         )
     ])
 
-    await update.message.reply_text(
+    await chat.reply_text(
         "🔒 Access Required!\n\n"
-        "Please join all required channels and verify.",
+        "Please join all required channels and verify your membership.",
         reply_markup=InlineKeyboardMarkup(buttons)
     )
+
+
+async def force_join_message(update, context):
+    await send_force_join(update.effective_message, context.bot)
 
 
 # ================= AUTO DELETE =================
@@ -217,6 +234,7 @@ async def delete_delivered_message(context):
             chat_id=data["chat_id"],
             message_id=data["message_id"]
         )
+
     except TelegramError:
         logger.warning("Auto delete could not remove message")
 
@@ -227,29 +245,79 @@ async def schedule_delete(context, chat_id, message_id):
     if seconds <= 0:
         return
 
+    if context.job_queue is None:
+        logger.error("JobQueue is unavailable")
+        return
+
     context.job_queue.run_once(
         delete_delivered_message,
         when=timedelta(seconds=seconds),
         data={
             "chat_id": chat_id,
-            "message_id": message_id,
+            "message_id": message_id
         },
         name=f"delete_{chat_id}_{message_id}"
     )
+
+
+# ================= CUSTOM START MESSAGE =================
+
+async def save_start_message(update, context):
+    if not context.user_data.get("awaiting_start_message"):
+        return
+
+    if not is_admin(update.effective_user.id):
+        return
+
+    new_message = (update.message.text or "").strip()
+
+    if not new_message:
+        await update.message.reply_text(
+            "❌ Message cannot be empty. Send it again."
+        )
+        return
+
+    set_setting("start_message", new_message)
+
+    context.user_data["awaiting_start_message"] = False
+
+    await update.message.reply_text(
+        "✅ Custom Start Message saved successfully!",
+        reply_markup=admin_menu()
+    )
+
+
+async def cancel(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+
+    if context.user_data.get("awaiting_start_message"):
+        context.user_data["awaiting_start_message"] = False
+        await update.message.reply_text(
+            "❎ Start Message setup cancelled.",
+            reply_markup=admin_menu()
+        )
 
 
 # ================= START =================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    chat = update.effective_chat
+
+    if is_admin(user.id) and not context.args:
+        await update.message.reply_text(
+            "👑 Welcome Admin!\n\n"
+            "Send me any supported file to create a link.",
+            reply_markup=main_menu()
+        )
+        return
+
+    if not await check_membership(context.bot, user.id):
+        await force_join_message(update, context)
+        return
 
     if context.args:
-        if not await check_membership(
-            context.bot, user.id
-        ):
-            await force_join_message(update)
-            return
-
         code = context.args[0]
 
         with db() as con:
@@ -266,7 +334,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         try:
             sent = await context.bot.copy_message(
-                chat_id=update.effective_chat.id,
+                chat_id=chat.id,
                 from_chat_id=STORAGE_CHANNEL,
                 message_id=item["message_id"],
                 protect_content=protection()
@@ -274,39 +342,30 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await schedule_delete(
                 context,
-                update.effective_chat.id,
+                chat.id,
                 sent.message_id
             )
 
         except TelegramError:
             logger.exception("File delivery failed")
+
             await update.message.reply_text(
                 "❌ File delivery failed. Please contact admin."
             )
 
         return
 
-    if is_admin(user.id):
-        await update.message.reply_text(
-            "👑 Welcome Admin!\n\n"
-            "Send me any supported file to create a link.",
-            reply_markup=main_menu()
-        )
-    else:
-        await update.message.reply_text(
-            "👋 Welcome to UZIX File Store!",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton(
-                    "📢 Verify Membership",
-                    callback_data="verify"
-                )]
-            ])
-        )
+    welcome_text = (
+        get_setting("start_message")
+        or "👋 Welcome to UZIX File Store!"
+    )
+
+    await update.message.reply_text(welcome_text)
 
 
 # ================= FILE UPLOAD =================
 
-async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def receive_file(update, context):
     if not is_admin(update.effective_user.id):
         await update.message.reply_text(
             "⛔ Only admin can upload files."
@@ -325,16 +384,15 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         code = secrets.token_urlsafe(12)
 
         file_name = (
-            msg.document.file_name
-            if msg.document else
-            msg.video.file_name
-            if msg.video else
+            msg.document.file_name if msg.document else
+            msg.video.file_name if msg.video else
             "Telegram Media"
         )
 
         with db() as con:
             con.execute(
-                "INSERT INTO files(code, message_id, file_name) VALUES (?, ?, ?)",
+                "INSERT INTO files(code, message_id, file_name) "
+                "VALUES (?, ?, ?)",
                 (code, copied.message_id, file_name)
             )
 
@@ -352,6 +410,7 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     except TelegramError:
         logger.exception("Upload failed")
+
         await msg.reply_text(
             "❌ Upload failed. Check storage channel permissions."
         )
@@ -359,7 +418,7 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ================= ADMIN COMMANDS =================
 
-async def addchannel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def addchannel(update, context):
     if not is_admin(update.effective_user.id):
         return
 
@@ -373,6 +432,7 @@ async def addchannel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         chat = await context.bot.get_chat(channel)
+
         member = await context.bot.get_chat_member(
             chat.id,
             context.bot.id
@@ -400,7 +460,7 @@ async def addchannel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-async def removechannel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def removechannel(update, context):
     if not is_admin(update.effective_user.id):
         return
 
@@ -412,6 +472,7 @@ async def removechannel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         chat = await context.bot.get_chat(context.args[0])
+
         with db() as con:
             con.execute(
                 "DELETE FROM channels WHERE channel=?",
@@ -426,7 +487,7 @@ async def removechannel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ================= BUTTONS =================
 
-async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def buttons(update, context):
     query = update.callback_query
     await query.answer()
 
@@ -436,33 +497,12 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "verify":
         if await check_membership(context.bot, user_id):
             await query.edit_message_text(
-                "✅ Membership verified! Send /start again to continue."
+                "✅ Membership verified!\n\n"
+                "Now send /start again to continue."
             )
         else:
-            buttons = []
-            for channel in get_channels():
-                try:
-                    chat = await context.bot.get_chat(channel)
-                    if chat.username:
-                        buttons.append([
-                            InlineKeyboardButton(
-                                f"Join {chat.title}",
-                                url=f"https://t.me/{chat.username}"
-                            )
-                        ])
-                except TelegramError:
-                    pass
+            await send_force_join(query.message, context.bot)
 
-            buttons.append([
-                InlineKeyboardButton(
-                    "✅ Verify Again",
-                    callback_data="verify"
-                )
-            ])
-
-            await query.edit_message_reply_markup(
-                reply_markup=InlineKeyboardMarkup(buttons)
-            )
         return
 
     if not is_admin(user_id):
@@ -481,30 +521,64 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=admin_menu()
         )
 
+    elif data == "set_start_message":
+        context.user_data["awaiting_start_message"] = True
+
+        current = (
+            get_setting("start_message")
+            or "(No message set)"
+        )
+
+        await query.edit_message_text(
+            "💬 SET CUSTOM START MESSAGE\n\n"
+            "Send your new welcome message now.\n\n"
+            "Current message:\n"
+            f"{current}\n\n"
+            "Send /cancel to cancel.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    "🔙 Back",
+                    callback_data="settings"
+                )]
+            ])
+        )
+
     elif data == "protect":
         set_setting(
             "protect",
             "0" if protection() else "1"
         )
+
         await query.edit_message_reply_markup(
             reply_markup=admin_menu()
         )
 
     elif data == "force":
         current = get_setting("force_join") == "1"
-        set_setting("force_join", "0" if current else "1")
+
+        set_setting(
+            "force_join",
+            "0" if current else "1"
+        )
+
         await query.edit_message_reply_markup(
             reply_markup=admin_menu()
         )
 
     elif data == "delete_menu":
         keyboard = [
-            [InlineKeyboardButton("1 minute", callback_data="del_60"),
-             InlineKeyboardButton("5 minutes", callback_data="del_300")],
-            [InlineKeyboardButton("15 minutes", callback_data="del_900"),
-             InlineKeyboardButton("30 minutes", callback_data="del_1800")],
-            [InlineKeyboardButton("1 hour", callback_data="del_3600"),
-             InlineKeyboardButton("6 hours", callback_data="del_21600")],
+            [
+                InlineKeyboardButton("1 minute", callback_data="del_60"),
+                InlineKeyboardButton("5 minutes", callback_data="del_300")
+            ],
+            [
+                InlineKeyboardButton("15 minutes", callback_data="del_900"),
+                InlineKeyboardButton("30 minutes", callback_data="del_1800")
+            ],
+            [
+                InlineKeyboardButton("1 hour", callback_data="del_3600"),
+                InlineKeyboardButton("6 hours", callback_data="del_21600")
+            ],
             [InlineKeyboardButton("24 hours", callback_data="del_86400")],
             [InlineKeyboardButton("Never", callback_data="del_0")],
             [InlineKeyboardButton("🔙 Back", callback_data="settings")]
@@ -517,7 +591,9 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("del_"):
         seconds = int(data.split("_")[1])
+
         set_setting("auto_delete", seconds)
+
         await query.edit_message_text(
             "✅ Auto Delete setting updated.",
             reply_markup=admin_menu()
@@ -548,19 +624,23 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "files":
         with db() as con:
             rows = con.execute(
-                "SELECT code, file_name FROM files ORDER BY created_at DESC LIMIT 20"
+                "SELECT code, file_name FROM files "
+                "ORDER BY created_at DESC LIMIT 20"
             ).fetchall()
 
         if not rows:
             await query.message.reply_text("No files uploaded yet.")
         else:
             bot = await context.bot.get_me()
+
             text = "📁 Recent Files:\n\n"
+
             for row in rows:
                 text += (
                     f"📄 {row['file_name']}\n"
                     f"https://t.me/{bot.username}?start={row['code']}\n\n"
                 )
+
             await query.message.reply_text(text)
 
     elif data == "help":
@@ -584,9 +664,17 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("addchannel", addchannel))
     app.add_handler(CommandHandler("removechannel", removechannel))
+    app.add_handler(CommandHandler("cancel", cancel))
 
     app.add_handler(CallbackQueryHandler(buttons))
 
+    # Custom start message input
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND,
+        save_start_message
+    ))
+
+    # File uploads
     app.add_handler(MessageHandler(
         filters.Document.ALL
         | filters.VIDEO
